@@ -25,14 +25,19 @@ import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 
 import org.junit.After;
@@ -61,6 +66,8 @@ public class TestOpenSSLEngineOcsp {
 
     // Constants from OpenSSL's x509_vfy.h and ocsp.h
     private static final int X509_V_OK = 0;
+    // The only error the verification callback treats as a soft failure
+    private static final int X509_V_ERR_UNABLE_TO_GET_CRL = 3;
     private static final int X509_V_ERR_APPLICATION_VERIFICATION = 50;
     private static final int X509_V_ERR_OCSP_RESP_INVALID = 96;
     private static final int X509_V_ERR_OCSP_SIGNATURE_FAILURE = 97;
@@ -70,7 +77,15 @@ public class TestOpenSSLEngineOcsp {
     private static final int V_OCSP_CERTSTATUS_REVOKED = 1;
     private static final int V_OCSP_CERTSTATUS_UNKNOWN = 2;
     private static final int OCSP_RESPONSE_STATUS_SUCCESSFUL = 0;
+    private static final int OCSP_RESPONSE_STATUS_MALFORMEDREQUEST = 1;
+    private static final int OCSP_RESPONSE_STATUS_INTERNALERROR = 2;
+    private static final int OCSP_RESPONSE_STATUS_TRYLATER = 3;
+    private static final int OCSP_RESPONSE_STATUS_SIGREQUIRED = 5;
+    private static final int OCSP_RESPONSE_STATUS_UNAUTHORIZED = 6;
     private static final int MBSTRING_ASC = 0x1001;
+
+    // Must match OpenSSLEngine.OCSP_MAX_RESPONSE_SIZE
+    private static final int OCSP_MAX_RESPONSE_SIZE = 64 * 1024;
 
     private static final int DEFAULT_OCSP_TIMEOUT = 15000;
     private static final int SHORT_OCSP_TIMEOUT = 1000;
@@ -270,6 +285,29 @@ public class TestOpenSSLEngineOcsp {
             spec.nextUpdateOffset = null;
             respondOcsp(exchange, spec);
         });
+        // Signed, fresh response that reports the certificate status as unknown
+        ocspResponder.createContext("/unknown", exchange -> respondOcsp(exchange,
+                new ResponseSpec(V_OCSP_CERTSTATUS_UNKNOWN, caCert, caKey)));
+        // Unsuccessful OCSP responses. These never contain a basic response.
+        ocspResponder.createContext("/malformed-request", unsuccessfulResponse(OCSP_RESPONSE_STATUS_MALFORMEDREQUEST));
+        ocspResponder.createContext("/internal-error", unsuccessfulResponse(OCSP_RESPONSE_STATUS_INTERNALERROR));
+        ocspResponder.createContext("/try-later", unsuccessfulResponse(OCSP_RESPONSE_STATUS_TRYLATER));
+        ocspResponder.createContext("/sig-required", unsuccessfulResponse(OCSP_RESPONSE_STATUS_SIGREQUIRED));
+        ocspResponder.createContext("/unauthorized", unsuccessfulResponse(OCSP_RESPONSE_STATUS_UNAUTHORIZED));
+        // HTTP level failures and invalid response bodies
+        ocspResponder.createContext("/http-error", exchange -> respond(exchange, 500, new byte[0]));
+        ocspResponder.createContext("/garbage", exchange -> respond(exchange, 200,
+                "This is not a DER encoded OCSP response".getBytes(StandardCharsets.ISO_8859_1)));
+        ocspResponder.createContext("/maximum-size", exchange -> {
+            byte[] body = new byte[OCSP_MAX_RESPONSE_SIZE];
+            Arrays.fill(body, (byte) 0xFF);
+            respond(exchange, 200, body);
+        });
+        ocspResponder.createContext("/oversized", exchange -> {
+            byte[] body = new byte[OCSP_MAX_RESPONSE_SIZE + 1];
+            Arrays.fill(body, (byte) 0xFF);
+            respond(exchange, 200, body);
+        });
         ocspResponder.start();
     }
 
@@ -409,10 +447,120 @@ public class TestOpenSSLEngineOcsp {
         long start = System.nanoTime();
         Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN, processOCSPRequest(responderUrl("/slow")));
         long durationMillis = (System.nanoTime() - start) / 1000000;
-        Assert.assertEquals(X509_V_ERR_APPLICATION_VERIFICATION, getError());
+        // A responder that cannot be reached in time is a soft failure, consistent with JSSE
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, getError());
         Assert.assertTrue("The OCSP request took [" + durationMillis + "] ms and did not time out",
                 durationMillis < SLOW_RESPONDER_DELAY - 2000);
-        Assert.assertEquals("Client certificate accepted although the OCSP check failed", 0, verify());
+    }
+
+
+    @Test
+    public void testResponderUnreachable() throws Throwable {
+        // Nothing is listening on the port so the connection is refused
+        int port;
+        try (ServerSocket serverSocket = new ServerSocket(0, 1, InetAddress.getByName(HOST))) {
+            port = serverSocket.getLocalPort();
+        }
+        doTestOcspSoftFailure(new URL("http://" + HOST + ":" + port + "/closed"));
+    }
+
+
+    @Test
+    public void testResponderHttpError() throws Throwable {
+        // The responder returns an HTTP error status rather than an OCSP response
+        doTestOcspSoftFailure(responderUrl("/http-error"));
+    }
+
+
+    @Test
+    public void testResponseTryLater() throws Throwable {
+        // An unsuccessful OCSP response must not be treated as success
+        doTestOcspSoftFailure(responderUrl("/try-later"));
+    }
+
+
+    @Test
+    public void testResponseInternalError() throws Throwable {
+        // An unsuccessful OCSP response must not be treated as success
+        doTestOcspSoftFailure(responderUrl("/internal-error"));
+    }
+
+
+    @Test
+    public void testResponseMalformedRequest() throws Throwable {
+        // An unsuccessful OCSP response that cannot be soft-failed
+        doTestOcspFailure("/malformed-request", X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseSigRequired() throws Throwable {
+        // An unsuccessful OCSP response that cannot be soft-failed
+        doTestOcspFailure("/sig-required", X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseUnauthorized() throws Throwable {
+        // An unsuccessful OCSP response that cannot be soft-failed
+        doTestOcspFailure("/unauthorized", X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseCertStatusUnknown() throws Throwable {
+        // A valid response that does not vouch for the certificate must not be treated as success
+        doTestOcspFailure("/unknown", X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseGarbage() throws Throwable {
+        // A response body that is not an OCSP response
+        doTestOcspFailure("/garbage", X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseMaximumSize() throws Throwable {
+        // A response body of the maximum permitted size is processed (and rejected because it is not valid)
+        doTestOcspFailure("/maximum-size", X509_V_ERR_APPLICATION_VERIFICATION);
+    }
+
+
+    @Test
+    public void testResponseOversized() throws Throwable {
+        // The response body is not read beyond the maximum permitted size
+        doTestOcspFailure("/oversized", X509_V_ERR_OCSP_RESP_INVALID);
+    }
+
+
+    @Test
+    public void testProcessOcspNoCurrentCertificate() throws Throwable {
+        // Without a certificate there is nothing to check. That must not be reported as success.
+        createVerificationContext(DEFAULT_OCSP_TIMEOUT);
+
+        Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN, processOCSP());
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, getError());
+    }
+
+
+    @Test
+    public void testProcessOcspNoIssuer() throws Throwable {
+        // Without the issuer an OCSP request cannot be built. That must not be reported as success.
+        createVerificationContext(DEFAULT_OCSP_TIMEOUT);
+        downcall("X509_STORE_CTX_set_current_cert", null, addressLayout, addressLayout).invokeWithArguments(x509ctx,
+                leafCert);
+        /*
+         * The context has not built a chain so it has no untrusted certificates. An error depth of -1 ensures the
+         * certificate is not treated as a trust anchor. The context has no current issuer.
+         */
+        Object intLayout = Class.forName("java.lang.foreign.ValueLayout").getField("JAVA_INT").get(null);
+        downcall("X509_STORE_CTX_set_error_depth", null, addressLayout, intLayout).invokeWithArguments(x509ctx,
+                Integer.valueOf(-1));
+
+        Assert.assertEquals(V_OCSP_CERTSTATUS_UNKNOWN, processOCSP());
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, getError());
     }
 
 
@@ -421,16 +569,33 @@ public class TestOpenSSLEngineOcsp {
 
         Assert.assertEquals("OCSP response from [" + path + "] was accepted", V_OCSP_CERTSTATUS_UNKNOWN,
                 processOCSPRequest(responderUrl(path)));
-        Assert.assertEquals(expectedError, getError());
+        int error = getError();
+        Assert.assertEquals(expectedError, error);
 
         /*
-         * The verification context has no current certificate so the OCSP
-         * processing in the callback returns V_OCSP_CERTSTATUS_UNKNOWN and
-         * leaves the error set by processOCSPRequest() above unchanged. This is
-         * the state the callback sees after an OCSP response has been rejected.
-         * The certificate must be rejected.
+         * The verification callback rejects the certificate after an OCSP
+         * check with an unknown result unless the error is X509_V_OK or the
+         * soft-failable X509_V_ERR_UNABLE_TO_GET_CRL. The callback can't be
+         * used directly here as the verification context has no current
+         * certificate and processOCSP() treats that as a soft failure,
+         * replacing the error set by processOCSPRequest() above. Check the
+         * error against the callback's rule instead. The certificate must be
+         * rejected.
          */
-        Assert.assertEquals("Client certificate accepted although the OCSP response was not valid", 0, verify());
+        Assert.assertNotEquals("Client certificate accepted although the OCSP response was not valid", X509_V_OK,
+                error);
+        Assert.assertNotEquals("Client certificate accepted although the OCSP response was not valid",
+                X509_V_ERR_UNABLE_TO_GET_CRL, error);
+    }
+
+
+    private void doTestOcspSoftFailure(URL url) throws Throwable {
+        createVerificationContext(DEFAULT_OCSP_TIMEOUT);
+
+        Assert.assertEquals("OCSP response from [" + url + "] was accepted", V_OCSP_CERTSTATUS_UNKNOWN,
+                processOCSPRequest(url));
+        // The OCSP check failed. The error must be set and must be the one the callback treats as soft-failable.
+        Assert.assertEquals(X509_V_ERR_UNABLE_TO_GET_CRL, getError());
     }
 
 
@@ -476,6 +641,15 @@ public class TestOpenSSLEngineOcsp {
         } finally {
             ((AutoCloseable) localArena).close();
         }
+    }
+
+
+    private int processOCSP() throws Exception {
+        Class<?> engineStateClass = Class.forName(ENGINE + "$EngineState");
+        Method processOCSP =
+                Class.forName(ENGINE).getDeclaredMethod("processOCSP", engineStateClass, memorySegmentClass);
+        processOCSP.setAccessible(true);
+        return ((Integer) processOCSP.invoke(null, engineState, x509ctx)).intValue();
     }
 
 
@@ -545,6 +719,16 @@ public class TestOpenSSLEngineOcsp {
     }
 
 
+    private static HttpHandler unsuccessfulResponse(int responseStatus) {
+        return exchange -> {
+            ResponseSpec spec = new ResponseSpec(V_OCSP_CERTSTATUS_GOOD, caCert, caKey);
+            spec.responseStatus = responseStatus;
+            spec.basicResponse = false;
+            respondOcsp(exchange, spec);
+        };
+    }
+
+
     /*
      * Creates a DER encoded OCSP response for the provided DER encoded OCSP
      * request.
@@ -591,7 +775,7 @@ public class TestOpenSSLEngineOcsp {
                         Long.valueOf(0)));
             }
 
-            ocspResponse = ocspResponseCreate.invokeWithArguments(Integer.valueOf(OCSP_RESPONSE_STATUS_SUCCESSFUL),
+            ocspResponse = ocspResponseCreate.invokeWithArguments(Integer.valueOf(spec.responseStatus),
                     basicResponse);
             Assert.assertNotEquals(nullSegment, ocspResponse);
             int length = ((Integer) i2dOcspResponse.invokeWithArguments(ocspResponse, nullSegment)).intValue();
@@ -722,6 +906,7 @@ public class TestOpenSSLEngineOcsp {
         private final Object signerCert;
         private final Object signerKey;
         private Object statusCert = leafCert;
+        private int responseStatus = OCSP_RESPONSE_STATUS_SUCCESSFUL;
         private boolean basicResponse = true;
         private boolean copyNonce = true;
         private long thisUpdateOffset = 0;
